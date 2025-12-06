@@ -30,8 +30,27 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
-.env*
+# ===========================================
+# SENSITIVE FILES - NEVER COMMIT THESE
+# ===========================================
+
+# Environment files with secrets
+.env
+.env.*
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+!.env.example
+
+# API keys and secrets
+*.key
+*.secret
+secrets/
+.secrets
+
+# Supabase local config
+supabase/.temp/
 
 # vercel
 .vercel
@@ -39,3 +58,16 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Logs
+logs/
+*.log
+
+# OS files
+Thumbs.db
