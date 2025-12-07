@@ -1,12 +1,15 @@
 "use client";
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { createClient } from '@/lib/supabase-browser';
 import { Message, Conversation } from '@/lib/types';
-import { PaperAirplaneIcon, PlusIcon, ChatBubbleLeftIcon, Bars3Icon, ArrowRightOnRectangleIcon } from '@heroicons/react/24/outline';
+import { PaperAirplaneIcon, PlusIcon, ChatBubbleLeftIcon, Bars3Icon, ArrowRightOnRectangleIcon, TrashIcon } from '@heroicons/react/24/outline';
 import { format } from 'date-fns';
 import { User } from '@supabase/supabase-js';
 import { useRouter } from 'next/navigation';
+
+// Create supabase client once outside component
+const supabase = createClient();
 
 export default function ChatPage() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -17,29 +20,129 @@ export default function ChatPage() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const supabase = createClient();
   const router = useRouter();
 
-  // Get current user
+  // Get current user once on mount
   useEffect(() => {
     supabase.auth.getUser().then(({ data: { user } }) => {
       setUser(user);
     });
-  }, [supabase.auth]);
+  }, []);
 
-  // Fetch conversations when user is available
+  // Ensure chatbot_user record exists for authenticated user
+  const ensureChatbotUser = useCallback(async (authUser: User) => {
+    if (!authUser) return null;
+
+    // Check if chatbot_user already exists
+    const { data: existingUser } = await supabase
+      .from('chatbot_users')
+      .select('user_id')
+      .eq('auth_user_id', authUser.id)
+      .single();
+
+    if (existingUser) {
+      return existingUser.user_id;
+    }
+
+    // Create new chatbot_user record
+    const { data: newUser, error } = await supabase
+      .from('chatbot_users')
+      .insert({
+        username: authUser.email?.split('@')[0] || 'user',
+        email: authUser.email || '',
+        display_name: authUser.user_metadata?.full_name || authUser.email?.split('@')[0] || 'User',
+        user_type: 'employee',
+        is_active: true,
+        auth_user_id: authUser.id,
+      })
+      .select('user_id')
+      .single();
+
+    if (error) {
+      console.error('Error creating chatbot user:', error);
+      return null;
+    }
+
+    return newUser?.user_id;
+  }, []);
+
+  // Fetch conversations when user is set
+  const loadConversations = useCallback(async () => {
+    if (!user) return;
+
+    const { data, error } = await supabase
+      .from('conversations')
+      .select('*')
+      .eq('auth_user_id', user.id)
+      .order('started_at', { ascending: false });
+
+    if (!error && data) {
+      setConversations(data);
+      // Only set active if we don't have one
+      if (data.length > 0 && activeConversationId === null) {
+        setActiveConversationId(data[0].conversation_id);
+      }
+    }
+  }, [user, activeConversationId]);
+
   useEffect(() => {
     if (user) {
-      fetchConversations();
+      loadConversations();
     }
-  }, [user]);
+  }, [user, loadConversations]);
 
   // Fetch messages when conversation changes
   useEffect(() => {
-    if (activeConversationId) {
-      fetchMessages(activeConversationId);
-      subscribeToMessages(activeConversationId);
+    if (!activeConversationId) {
+      setMessages([]);
+      return;
     }
+
+    const loadMessages = async () => {
+      try {
+        const { data, error } = await supabase
+          .from('messages')
+          .select('*')
+          .eq('conversation_id', activeConversationId)
+          .order('created_at', { ascending: true });
+
+        if (error) {
+          console.error('Error loading messages:', error);
+          setMessages([]);
+        } else {
+          console.log('Loaded messages for conversation', activeConversationId, ':', data);
+          setMessages(data || []);
+        }
+      } catch (err) {
+        console.error('Exception loading messages:', err);
+        setMessages([]);
+      }
+    };
+
+    loadMessages();
+
+    // Subscribe to new messages
+    const channel = supabase
+      .channel(`messages:${activeConversationId}`)
+      .on('postgres_changes', {
+        event: 'INSERT',
+        schema: 'public',
+        table: 'messages',
+        filter: `conversation_id=eq.${activeConversationId}`,
+      }, (payload) => {
+        setMessages((prev) => {
+          // Avoid duplicates
+          if (prev.some(m => m.message_id === (payload.new as Message).message_id)) {
+            return prev;
+          }
+          return [...prev, payload.new as Message];
+        });
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
   }, [activeConversationId]);
 
   // Scroll to bottom when messages change
@@ -53,78 +156,89 @@ export default function ChatPage() {
     router.refresh();
   };
 
-  const fetchConversations = async () => {
-    const { data } = await supabase
-      .from('conversations')
-      .select('*')
-      .order('started_at', { ascending: false });
-    setConversations(data || []);
-    if (data && data.length > 0 && !activeConversationId) {
-      setActiveConversationId(data[0].conversation_id);
-    }
-  };
-
-  const fetchMessages = async (conversationId: number) => {
-    const { data } = await supabase
-      .from('messages')
-      .select('*')
-      .eq('conversation_id', conversationId)
-      .order('created_at', { ascending: true });
-    setMessages(data || []);
-  };
-
-  const subscribeToMessages = (conversationId: number) => {
-    const channel = supabase
-      .channel(`messages:${conversationId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'messages',
-          filter: `conversation_id=eq.${conversationId}`,
-        },
-        (payload) => {
-          setMessages((prev) => [...prev, payload.new as Message]);
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  };
-
   const createNewConversation = async () => {
+    if (!user) return;
+
+    // Ensure chatbot_user record exists
+    const userId = await ensureChatbotUser(user);
+    if (!userId) {
+      console.error('Failed to create/get chatbot user');
+      return;
+    }
+
     const { data, error } = await supabase
       .from('conversations')
       .insert({
-        user_id: 7, // Default user for demo
+        user_id: userId,
+        auth_user_id: user.id,
         session_id: `session_${Date.now()}`,
         channel: 'web',
         is_active: true,
+        conversation_summary: 'New Chat',
       })
       .select()
       .single();
 
-    if (data) {
-      setConversations((prev) => [data, ...prev]);
+    if (!error && data) {
+      // Add to beginning of list
+      setConversations(prev => [data, ...prev]);
       setActiveConversationId(data.conversation_id);
+      setMessages([]);
+    } else {
+      console.error('Error creating conversation:', error);
+    }
+  };
+
+  const deleteConversation = async (conversationId: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+
+    if (!confirm('Delete this conversation?')) return;
+
+    // Delete messages first
+    await supabase.from('messages').delete().eq('conversation_id', conversationId);
+    // Delete conversation
+    await supabase.from('conversations').delete().eq('conversation_id', conversationId);
+
+    // Update local state
+    setConversations(prev => prev.filter(c => c.conversation_id !== conversationId));
+    if (activeConversationId === conversationId) {
+      setActiveConversationId(null);
       setMessages([]);
     }
   };
 
+  // Update conversation title based on first message
+  const updateConversationTitle = async (conversationId: number, firstMessage: string) => {
+    // Take first 50 chars of the message as title
+    const title = firstMessage.length > 50 ? firstMessage.substring(0, 50) + '...' : firstMessage;
+
+    await supabase
+      .from('conversations')
+      .update({ conversation_summary: title })
+      .eq('conversation_id', conversationId);
+
+    // Update local state
+    setConversations(prev => prev.map(c =>
+      c.conversation_id === conversationId
+        ? { ...c, conversation_summary: title }
+        : c
+    ));
+  };
+
   const sendMessage = async () => {
-    if (!input.trim() || isLoading) return;
+    if (!input.trim() || isLoading || !activeConversationId) return;
 
     const userMessage = input;
     setInput('');
     setIsLoading(true);
 
-    // Optimistic update for user message
+    // Check if this is the first message (for auto-naming)
+    const isFirstMessage = messages.length === 0;
+
+    // Optimistic update
     const tempUserMessage: Message = {
       message_id: Date.now(),
-      conversation_id: activeConversationId!,
+      conversation_id: activeConversationId,
       sender_type: 'user',
       message_text: userMessage,
       intent_id: null,
@@ -134,7 +248,12 @@ export default function ChatPage() {
       is_flagged: false,
       metadata: null,
     };
-    setMessages((prev) => [...prev, tempUserMessage]);
+    setMessages(prev => [...prev, tempUserMessage]);
+
+    // Update conversation title with first message
+    if (isFirstMessage) {
+      updateConversationTitle(activeConversationId, userMessage);
+    }
 
     try {
       const response = await fetch('/api/chat', {
@@ -152,10 +271,9 @@ export default function ChatPage() {
         throw new Error(data.error || 'Failed to send message');
       }
 
-      // Add bot response (real-time subscription will also catch this)
       const botMessage: Message = {
         message_id: Date.now() + 1,
-        conversation_id: activeConversationId!,
+        conversation_id: activeConversationId,
         sender_type: 'bot',
         message_text: data.response,
         intent_id: null,
@@ -165,13 +283,12 @@ export default function ChatPage() {
         is_flagged: false,
         metadata: null,
       };
-      setMessages((prev) => [...prev, botMessage]);
+      setMessages(prev => [...prev, botMessage]);
     } catch (error) {
-      console.error('Error sending message:', error);
-      // Add error message
+      console.error('Error:', error);
       const errorMessage: Message = {
         message_id: Date.now() + 1,
-        conversation_id: activeConversationId!,
+        conversation_id: activeConversationId,
         sender_type: 'bot',
         message_text: 'Sorry, I encountered an error. Please try again.',
         intent_id: null,
@@ -181,7 +298,7 @@ export default function ChatPage() {
         is_flagged: false,
         metadata: null,
       };
-      setMessages((prev) => [...prev, errorMessage]);
+      setMessages(prev => [...prev, errorMessage]);
     } finally {
       setIsLoading(false);
     }
@@ -192,6 +309,11 @@ export default function ChatPage() {
       e.preventDefault();
       sendMessage();
     }
+  };
+
+  const selectConversation = (conversationId: number) => {
+    setActiveConversationId(conversationId);
+    setIsSidebarOpen(false);
   };
 
   return (
@@ -214,38 +336,40 @@ export default function ChatPage() {
         <div className="flex-1 overflow-y-auto px-2 py-2 space-y-1">
           <div className="px-2 py-1 text-xs font-semibold text-gray-500 uppercase">Recent</div>
           {conversations.map((conv) => (
-            <button
+            <div
               key={conv.conversation_id}
-              onClick={() => {
-                setActiveConversationId(conv.conversation_id);
-                setIsSidebarOpen(false);
-              }}
-              className={`flex items-center gap-3 w-full px-3 py-3 rounded-lg text-left transition-colors ${activeConversationId === conv.conversation_id
+              className={`group flex items-center gap-2 w-full px-3 py-3 rounded-lg text-left transition-colors cursor-pointer ${activeConversationId === conv.conversation_id
                 ? 'bg-gray-800 text-white'
                 : 'text-gray-400 hover:bg-gray-800/50'
                 }`}
+              onClick={() => selectConversation(conv.conversation_id)}
             >
               <ChatBubbleLeftIcon className="w-5 h-5 shrink-0" />
               <div className="flex-1 min-w-0">
                 <p className="text-sm font-medium truncate">
-                  {conv.conversation_summary || 'New Conversation'}
+                  {conv.conversation_summary || 'New Chat'}
                 </p>
                 <p className="text-xs text-gray-500 truncate">
                   {format(new Date(conv.started_at), 'MMM d, HH:mm')}
                 </p>
               </div>
-            </button>
+              <button
+                onClick={(e) => deleteConversation(conv.conversation_id, e)}
+                className="p-1.5 text-gray-500 hover:text-red-400 hover:bg-gray-700 rounded opacity-0 group-hover:opacity-100 transition-all"
+                title="Delete"
+              >
+                <TrashIcon className="w-4 h-4" />
+              </button>
+            </div>
           ))}
         </div>
 
-        {/* User section at bottom */}
+        {/* User section */}
         <div className="p-4 border-t border-gray-800">
           <div className="flex items-center justify-between">
-            <div className="flex-1 min-w-0">
-              <p className="text-sm font-medium text-white truncate">
-                {user?.email || 'Guest'}
-              </p>
-            </div>
+            <p className="text-sm font-medium text-white truncate flex-1">
+              {user?.email || 'Guest'}
+            </p>
             <button
               onClick={handleSignOut}
               className="p-2 text-gray-400 hover:text-white hover:bg-gray-800 rounded-lg transition-colors"

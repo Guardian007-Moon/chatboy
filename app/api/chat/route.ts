@@ -1,10 +1,5 @@
-import { createClient } from '@supabase/supabase-js';
 import { NextRequest, NextResponse } from 'next/server';
-
-const supabase = createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-);
+import { createClient } from '@/lib/supabase-server';
 
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY!;
 
@@ -14,25 +9,58 @@ You are an AI assistant for an academic institution (ITC - Institute of Technolo
 You help users query academic data. Here's the database schema:
 
 TABLES:
-1. students (student_id VARCHAR PK, first_name, middle_name, last_name, gender, group_name, semester, year, academic_year, email)
-2. instructors (instructor_id VARCHAR PK, department_id, instructor_name, gender, email)
-3. subjects (subject_id SERIAL PK, subject_name, year, semester, total_teaching_hours)
-4. departments (department_id VARCHAR PK, department_name)
-5. rooms (room_id VARCHAR PK, room_type, floor, capacity)
-6. schedules (schedule_id SERIAL PK, department_id, room_id, subject_id, instructor_id, group_name, academic_year, start_date, end_date, start_time TIME, end_time TIME, day_of_week VARCHAR, is_recurring, schedule_type)
+1. Department (ID SERIAL PK, Name VARCHAR)
+2. Instructors (ID SERIAL PK, Department_ID INT, Name VARCHAR, Gender VARCHAR, Email VARCHAR UNIQUE)
+3. Subject (ID SERIAL PK, Name VARCHAR, Year INT, Semester INT, Description TEXT, Total_teaching_duration INT)
+4. Groups (ID SERIAL PK, Name VARCHAR UNIQUE)
+5. Student (ID SERIAL PK, Student_Name VARCHAR, Gender VARCHAR, Email VARCHAR UNIQUE)
+6. Student_enrollment (ID SERIAL PK, Student_ID INT, Group_ID INT, Academic_Year VARCHAR, Year INT, Semester INT)
+7. Subject_offering (ID SERIAL PK, Subject_ID INT, Instructor_ID INT, Academic_Year VARCHAR, Year INT, Semester INT)
+8. Room (ID SERIAL PK, Capacity INT)
+9. Schedule (ID SERIAL PK, Offering_ID INT, Room_ID INT, Type_of_class VARCHAR, Day_of_week VARCHAR, Start_time TIME, End_time TIME)
+10. Group_schedule (ID SERIAL PK, Group_ID INT, Schedule_ID INT)
+11. Subject_scores (ID SERIAL PK, Student_ID INT, Offering_ID INT, Score DECIMAL)
+12. Resources (ID SERIAL PK, Subject_ID INT, Title VARCHAR, Type_of_document VARCHAR, File_path VARCHAR)
+13. Event (ID SERIAL PK, Room_ID INT, Date DATE, Start_time TIME, End_time TIME, Type VARCHAR, Description TEXT)
 
 IMPORTANT NOTES:
-- day_of_week values are: 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday' (case-sensitive)
-- schedule_type values are: 'TD', 'Course', 'Exam', 'Lab'
+- Semester values: 1 or 2
+- Type_of_class in Schedule: 'Course', 'TD', 'Lab', 'Exam'
+- Type in Event: 'Exam', 'Workshop', 'Conference', etc.
+- Day_of_week values: 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'
 - Use single quotes for string values in SQL
 - Always use proper JOINs when combining tables
+- To find FREE rooms on a specific day: SELECT rooms that are NOT in Schedule for that day_of_week
 
 RELATIONSHIPS:
-- schedules.instructor_id → instructors.instructor_id
-- schedules.subject_id → subjects.subject_id
-- schedules.room_id → rooms.room_id
-- schedules.department_id → departments.department_id
-- instructors.department_id → departments.department_id
+- Instructors.Department_ID → Department.ID
+- Student_enrollment.Student_ID → Student.ID
+- Student_enrollment.Group_ID → Groups.ID
+- Subject_offering.Subject_ID → Subject.ID
+- Subject_offering.Instructor_ID → Instructors.ID
+- Schedule.Offering_ID → Subject_offering.ID
+- Schedule.Room_ID → Room.ID
+- Group_schedule.Group_ID → Groups.ID
+- Group_schedule.Schedule_ID → Schedule.ID
+- Subject_scores.Student_ID → Student.ID
+- Subject_scores.Offering_ID → Subject_offering.ID
+- Resources.Subject_ID → Subject.ID
+- Event.Room_ID → Room.ID (nullable)
+
+EXAMPLE QUERIES:
+- Free rooms on Monday: SELECT r.ID, r.Capacity FROM Room r WHERE r.ID NOT IN (SELECT s.Room_ID FROM Schedule s WHERE s.Day_of_week = 'Monday')
+- Events on specific date: SELECT * FROM Event WHERE Date = '2025-01-15'
+- Student schedule: SELECT * FROM Schedule s JOIN Group_schedule gs ON s.ID = gs.Schedule_ID WHERE gs.Group_ID = (SELECT Group_ID FROM Student_enrollment WHERE Student_ID = ?)
+- Student scores with subject names: SELECT st.Student_Name, sub.Name as subject_name, s.Score, so.Academic_Year, so.Semester FROM Subject_scores s JOIN Student st ON s.Student_ID = st.ID JOIN Subject_offering so ON s.Offering_ID = so.ID JOIN Subject sub ON so.Subject_ID = sub.ID WHERE st.Student_Name = 'LYVENG CHHAY'
+- Instructor subjects: SELECT i.Name as instructor_name, sub.Name as subject_name, so.Academic_Year FROM Instructors i JOIN Subject_offering so ON i.ID = so.Instructor_ID JOIN Subject sub ON so.Subject_ID = sub.ID WHERE i.Name = 'John Doe'
+- Complete schedule with details: SELECT s.Day_of_week, s.Start_time, s.End_time, sub.Name as subject, i.Name as instructor, r.ID as room_id, g.Name as group_name FROM Schedule s JOIN Subject_offering so ON s.Offering_ID = so.ID JOIN Subject sub ON so.Subject_ID = sub.ID JOIN Instructors i ON so.Instructor_ID = i.ID JOIN Room r ON s.Room_ID = r.ID JOIN Group_schedule gs ON s.ID = gs.Schedule_ID JOIN Groups g ON gs.Group_ID = g.ID
+- Student enrollment details: SELECT st.Student_Name, g.Name as group_name, se.Academic_Year, se.Year, se.Semester FROM Student st JOIN Student_enrollment se ON st.ID = se.Student_ID JOIN Groups g ON se.Group_ID = g.ID WHERE st.Student_Name = 'LYVENG CHHAY'
+- Events with room info: SELECT e.Date, e.Start_time, e.End_time, e.Type, e.Description, r.Capacity as room_capacity FROM Event e LEFT JOIN Room r ON e.Room_ID = r.ID WHERE e.Date = '2025-01-15'
+- Department instructors: SELECT d.Name as department, i.Name as instructor, i.Email FROM Department d JOIN Instructors i ON d.ID = i.Department_ID WHERE d.Name = 'Computer Science'
+- Instructor details: SELECT i.Name, i.Email, i.Gender, d.Name as department FROM Instructors i JOIN Department d ON i.Department_ID = d.ID WHERE i.Name = 'John Doe'
+- Instructor subjects: SELECT i.Name as instructor, sub.Name as subject_name, sub.Year, sub.Semester, so.Academic_Year FROM Instructors i JOIN Subject_offering so ON i.ID = so.Instructor_ID JOIN Subject sub ON so.Subject_ID = sub.ID WHERE i.Name = 'John Doe'
+- Instructor schedule: SELECT i.Name as instructor, s.Day_of_week, s.Start_time, s.End_time, sub.Name as subject, r.ID as room FROM Instructors i JOIN Subject_offering so ON i.ID = so.Instructor_ID JOIN Schedule sch ON so.ID = sch.Offering_ID JOIN Subject sub ON so.Subject_ID = sub.ID JOIN Room r ON sch.Room_ID = r.ID WHERE i.Name = 'John Doe'
+- Subject instructors: SELECT sub.Name as subject, i.Name as instructor, i.Email FROM Subject sub JOIN Subject_offering so ON sub.ID = so.Subject_ID JOIN Instructors i ON so.Instructor_ID = i.ID WHERE sub.Name = 'Database Systems'
 
 When users ask questions, generate a valid PostgreSQL query to answer them.
 Respond ONLY with JSON in this format:
@@ -74,6 +102,7 @@ async function callOpenRouter(messages: { role: string; content: string }[]) {
 
 export async function POST(request: NextRequest) {
     try {
+        const supabase = await createClient();
         const { message, conversationId } = await request.json();
 
         if (!message) {
@@ -139,17 +168,23 @@ export async function POST(request: NextRequest) {
 
         // Step 4: Save messages to database if conversationId provided
         if (conversationId) {
-            await supabase.from('messages').insert({
+            const { error: userMsgError } = await supabase.from('messages').insert({
                 conversation_id: conversationId,
                 sender_type: 'user',
                 message_text: message,
             });
+            if (userMsgError) {
+                console.error('Error saving user message:', userMsgError);
+            }
 
-            await supabase.from('messages').insert({
+            const { error: botMsgError } = await supabase.from('messages').insert({
                 conversation_id: conversationId,
                 sender_type: 'bot',
                 message_text: botResponse,
             });
+            if (botMsgError) {
+                console.error('Error saving bot message:', botMsgError);
+            }
         }
 
         return NextResponse.json({
